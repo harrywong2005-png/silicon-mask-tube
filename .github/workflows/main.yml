@@ -23,7 +23,7 @@ jobs:
           pip install feedparser duckduckgo-search
 
       - name: Run daily brief
-        run: python silicon_daily.py
+        run: python silicon
         env:
           SMTP_HOST: smtp.126.com
           SMTP_PORT: '465'
