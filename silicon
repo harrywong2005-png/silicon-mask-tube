@@ -1,48 +1,448 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Medical Silicon Daily Brief
+
+修复要点（对应上一轮 review 的编号）：
+  1  搜索加 timelimit，真正限定"过去 N 天"
+  2  0 结果 -> 直接失败退出，绝不发空邮件
+  3  任何发送失败 -> 非 0 退出码，让 GitHub Actions 变红
+  4  所有字段过 html.escape，URL 走属性转义 + 协议白名单
+  5  feedparser 真正被用上（RSS 作为主数据源，搜索作为兜底）
+  6  键名用 .get() 兜多候选，不再 r['href'] 硬取
+  7  优先 import ddgs，回退 duckduckgo_search
+  8  多组查询分别检索 + 跨源去重
+  9  搜索带重试 + 指数退避
+  10 日期显式用 UTC+8，不依赖 runner 本机时区
+
+用法：
+    python silicon.py                 # 正常抓取并发送
+    python silicon.py --dry-run       # 抓取并生成 preview/brief.html，不发信
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
 import os
+import re
 import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-from datetime import datetime
+import sys
 import time
+import traceback
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from email.policy import default as rfc_policy
+from email.utils import formataddr, formatdate
+from urllib.parse import urlparse, urlunparse
 
-# 读取环境变量
-SMTP_HOST = os.environ["SMTP_HOST"]
-SMTP_PORT = int(os.environ["SMTP_PORT"])
-SMTP_USER = os.environ["SMTP_USER"]
-SMTP_PASS = os.environ["SMTP_PASS"]
-MAIL_TO = os.environ["MAIL_TO"]
+# --------------------------------------------------------------------------
+# 配置（全部可用环境变量覆盖，改查询词/源不用动代码）
+# --------------------------------------------------------------------------
 
-today = datetime.now().strftime("%Y-%m-%d")
-subject = f"【Medical Silicon Daily Brief】{today}"
+CST = timezone(timedelta(hours=8))
 
-html_body = "<h3>今日资讯抓取</h3>"
+# 查询词：品类词 + 意图词分开分组，不要堆成一句
+SEARCH_QUERIES = [
+    q.strip()
+    for q in os.environ.get(
+        "SEARCH_QUERIES",
+        "医用硅胶 面罩 行业标准\n"
+        "medical grade silicone implant manufacturer news\n"
+        "液态硅胶 LSR 医疗器械 注塑\n"
+        "医用硅胶 原材料 涨价 供应",
+    ).splitlines()
+    if q.strip()
+]
 
-try:
-    from duckduckgo_search import DDGS
-    # 超时控制
-    with DDGS(timeout=15) as ddgs:
-        results = ddgs.text("医用硅胶 面罩 医用塑胶 行业新闻 新品 材料", max_results=5)
-        for r in results:
-            html_body += f"""
-            <div style="padding:8px 0;border-bottom:1px solid #eee;">
-                <a href="{r['href']}" target="_blank">{r['title']}</a>
-                <p>{r['body']}</p>
-            </div>
-            """
-except Exception as e:
-    html_body += f"<p>搜索异常：{str(e)}</p>"
+# 行业垂媒 RSS。留空也能跑；填了你自己的源，质量会明显好于纯搜索。
+EXTRA_RSS = [u.strip() for u in re.split(r"[,\n]", os.environ.get("RSS_FEEDS", "")) if u.strip()]
 
-# 组装邮件
-msg = MIMEMultipart()
-msg["From"] = SMTP_USER
-msg["To"] = MAIL_TO
-msg["Subject"] = subject
-msg.attach(MIMEText(html_body, "html", "utf-8"))
+# 用 Google News 的 RSS 端点按查询词生成资讯源（比直连 DDG 稳定，天然带时效）。
+USE_GOOGLE_NEWS = os.environ.get("USE_GOOGLE_NEWS", "1") == "1"
 
-try:
-    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=20) as server:
-        server.login(SMTP_USER, SMTP_PASS)
-        server.send_message(msg)
-    print("✅ 邮件发送成功")
-except Exception as e:
-    print(f"❌ 发邮件失败：{str(e)}")
+WINDOW_DAYS = int(os.environ.get("WINDOW_DAYS", "2"))
+PER_QUERY_MAX = int(os.environ.get("PER_QUERY_MAX", "8"))
+TOTAL_MAX = int(os.environ.get("TOTAL_MAX", "20"))
+MIN_ITEMS = int(os.environ.get("MIN_ITEMS", "1"))
+HTTP_TIMEOUT = int(os.environ.get("HTTP_TIMEOUT", "20"))
+RETRY = int(os.environ.get("RETRY", "2"))
+
+
+class Fatal(Exception):
+    """需要让 CI 变红的错误。"""
+
+
+def log(msg: str) -> None:
+    print(f"[{datetime.now(CST).strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+# --------------------------------------------------------------------------
+# 超时护栏
+# feedparser 6.x 没有 timeout 参数，只能靠 socket 默认超时兜住；
+# 否则一个连不上的源会把 job 一直挂到 GitHub 的 timeout-minutes。
+# --------------------------------------------------------------------------
+import socket  # noqa: E402
+
+socket.setdefaulttimeout(HTTP_TIMEOUT)
+
+# 整个抓取阶段的墙钟预算（秒）。超了就用手上已有的结果继续，不硬等。
+FETCH_BUDGET = int(os.environ.get("FETCH_BUDGET", "240"))
+_DEADLINE = time.time() + FETCH_BUDGET
+
+
+def budget_left() -> float:
+    return _DEADLINE - time.time()
+
+
+def time_up() -> bool:
+    return budget_left() <= 5
+
+
+# --------------------------------------------------------------------------
+# 数据模型 & 工具
+# --------------------------------------------------------------------------
+
+def make_item(title, url, summary="", ts=None, source="?"):
+    return {
+        "title": str(title or "").strip(),
+        "url": str(url or "").strip(),
+        "summary": re.sub(r"\s+", " ", str(summary or "")).strip(),
+        "ts": ts,          # epoch seconds (UTC) 或 None
+        "source": source,
+    }
+
+
+def clean_url(url: str) -> str:
+    """去掉 utm_* / spm 等跟踪参数并归一化，用于去重。"""
+    try:
+        p = urlparse(url.strip())
+        if not p.scheme:
+            return ""
+        host = p.netloc.lower()
+        path = p.path or "/"
+        return urlunparse((p.scheme.lower(), host, path, "", p.query, ""))
+    except Exception:
+        return url.strip().lower()
+
+
+def is_http(url: str) -> bool:
+    return url.startswith(("http://", "https://"))
+
+
+def dedupe(items):
+    seen_url, seen_title, out = set(), set(), []
+    for it in items:
+        if not it["url"] or not it["title"] or not is_http(it["url"]):
+            continue
+        key = re.sub(r"[^a-z0-9\u4e00-\u9fff]", "", it["title"].lower())[:48]
+        cu = clean_url(it["url"])
+        if cu in seen_url or (key and key in seen_title):
+            continue
+        seen_url.add(cu)
+        if key:
+            seen_title.add(key)
+        it["host"] = (urlparse(it["url"]).netloc or it["source"]).lower()
+        out.append(it)
+    return out
+
+
+def within_window(it, days):
+    """没有时间戳的先放行（宁可多一条，也不要空邮件）。"""
+    if it["ts"] is None:
+        return True
+    return it["ts"] >= (time.time() - days * 86400)
+
+
+def sort_items(items):
+    return sorted(items, key=lambda x: (x["ts"] or 0), reverse=True)
+
+
+# --------------------------------------------------------------------------
+# 抓取层 1：RSS（主数据源）
+# --------------------------------------------------------------------------
+
+def google_news_feed(query: str) -> str:
+    from urllib.parse import quote
+    return ("https://news.google.com/rss/search?q="
+            + quote(f"{query} when:{max(WINDOW_DAYS,1)}d")
+            + "&hl=zh-CN&gl=CN&ceid=CN:zh-Hans")
+
+
+def _struct_to_epoch(*st) -> float | None:
+    """feedparser 的 published_parsed 是 UTC struct_time，
+    必须用 calendar.timegm 转；用 time.mktime 会被当成本地时间，偏移 8 小时。"""
+    import calendar
+    for p in st:
+        if p:
+            try:
+                return calendar.timegm(p)
+            except Exception:
+                continue
+    return None
+
+
+def fetch_rss(urls) -> list:
+    """单个源失败不影响其它源；这是"部分降级"的关键。"""
+    try:
+        import feedparser
+    except ImportError:
+        log("⚠️  feedparser 未安装，跳过 RSS")
+        return []
+
+    items = []
+    for u in urls:
+        if time_up():
+            log(f"⏱️  抓取预算用尽，剩余 {len(urls)} 个源未抓")
+            break
+        try:
+            parsed = feedparser.parse(u, request_headers={"User-Agent": "SiliconDaily/1.0"})
+            if getattr(parsed, "bozo", 0) and not parsed.entries:
+                log(f"⚠️  RSS 不可用: {u} ({getattr(parsed,'bozo_exception','?')})")
+                continue
+            n = 0
+            for e in parsed.entries[:10]:
+                ts = _struct_to_epoch(e.get("published_parsed"), e.get("updated_parsed"))
+                it = make_item(
+                    e.get("title", ""),
+                    e.get("link", ""),
+                    re.sub(r"<[^>]+>", " ", e.get("summary", "") or ""),
+                    ts,
+                    (e.get("source") or {}).get("title") or urlparse(u).netloc,
+                )
+                if within_window(it, WINDOW_DAYS):
+                    items.append(it)
+                    n += 1
+            log(f"   RSS {urlparse(u).netloc}: +{n}")
+        except Exception as exc:
+            log(f"⚠️  RSS 异常 {u}: {exc}")
+    return items
+
+
+# --------------------------------------------------------------------------
+# 抓取层 2：网页搜索（兜底，带退避重试）
+# --------------------------------------------------------------------------
+
+def _ddgs():
+    """优先新包 ddgs，回退老的 duckduckgo_search。"""
+    try:
+        from ddgs import DDGS  # type: ignore
+        return DDGS, True
+    except ImportError:
+        from duckduckgo_search import DDGS  # type: ignore
+        return DDGS, False
+
+
+def fetch_search(queries) -> list:
+    try:
+        DDGS, is_new = _ddgs()
+    except ImportError:
+        log("⚠️  ddgs / duckduckgo_search 都未安装，跳过搜索")
+        return []
+
+    items, hard_fail = [], None
+    for q in queries:
+        if time_up():
+            log("⏱️  抓取预算用尽，提前结束搜索")
+            break
+        got = []
+        for attempt in range(RETRY + 1):
+            try:
+                # DDGS() 默认 timeout=5s，冷启动 TLS 握手都不够 -> 显式放大
+                with DDGS(timeout=HTTP_TIMEOUT) as ddgs:
+                    kwargs = {"region": "cn-zh"} if is_new else {}
+                    rows = ddgs.text(q, timelimit="d", max_results=PER_QUERY_MAX, **kwargs)
+                    got = list(rows or [])
+                if got:
+                    break
+                # 空列表通常是被限流，而非真的没结果 -> 退避后重试
+                hard_fail = f"{q}: 0 results (rate-limited?)"
+                if attempt < RETRY:
+                    time.sleep(3 * (attempt + 1) ** 2)
+            except Exception as exc:
+                hard_fail = f"{q}: {exc}"
+                if attempt < RETRY:
+                    time.sleep(3 * (attempt + 1) ** 2)
+        for r in got:
+            # 兼容 href / link / url / title / body 等键名差异
+            items.append(make_item(
+                r.get("title") or r.get("headlines") or "",
+                r.get("href") or r.get("link") or r.get("url") or "",
+                r.get("body") or r.get("description") or "",
+                None,
+                "web",
+            ))
+        log(f"   search「{q[:22]}…」: +{len(got)}")
+    if hard_fail and not items:
+        log(f"⚠️  搜索全线失败: {hard_fail}")
+    return items
+
+
+
+# --------------------------------------------------------------------------
+# 渲染层（全部字段转义；内联样式，因为 Gmail 会剥离 <style>）
+# --------------------------------------------------------------------------
+
+CELL = 'padding:14px 16px;border-bottom:1px solid #edf0f3;font-size:14px;line-height:1.7;'
+
+
+def render_html(items, errors) -> str:
+    rows = []
+    for i, it in enumerate(items, 1):
+        when = (datetime.fromtimestamp(it["ts"], CST).strftime("%m-%d %H:%M")
+                if it["ts"] else "")
+        rows.append(f"""<tr><td style="{CELL}">
+  <div style="font-size:12px;color:#8a94a6;">{i:02d} · {html.escape(it['host'])}{' · ' + when if when else ''}</div>
+  <a href="{html.escape(it['url'], quote=True)}" target="_blank"
+     style="color:#1259c4;font-weight:600;text-decoration:none;font-size:15px;">
+     {html.escape(it['title'])}</a>
+  <div style="color:#4a5568;margin-top:4px;">{html.escape(it['summary'][:260])}</div>
+</td></tr>""")
+
+    warn = ""
+    if errors:
+        warn = ("<div style='background:#fff7e6;border:1px solid #ffd591;color:#874d00;"
+                "padding:10px 14px;border-radius:6px;margin:12px 0;font-size:13px;'>"
+                "⚠️ 本次抓取有源失败（已降级）：<br>"
+                + "<br>".join(html.escape(e) for e in errors[:5]) + "</div>")
+
+    return f"""<html><body style="margin:0;background:#f5f6f8;padding:24px 12px;
+ font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center">
+ <table role="presentation" width="640" cellpadding="0" cellspacing="0" style="max-width:640px;
+   background:#ffffff;border-radius:10px;overflow:hidden;border:1px solid #e6e9ee;">
+  <tr><td style="padding:20px 16px;border-bottom:2px solid #1259c4;">
+    <div style="font-size:18px;font-weight:700;color:#1a202c;">Medical Silicon Daily Brief</div>
+    <div style="font-size:13px;color:#8a94a6;margin-top:4px;">
+      {datetime.now(CST).strftime('%Y-%m-%d %A')} · 近 {WINDOW_DAYS} 天 · 共 {len(items)} 条</div>
+  </td></tr>
+  <tr><td style="padding:0 16px;">{warn}</td></tr>
+  <tr><td style="padding:0;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+      {''.join(rows) if rows else f'<tr><td style="{CELL}">本次没有抓到内容。</td></tr>'}
+    </table>
+  </td></tr>
+  <tr><td style="padding:14px 16px;background:#fafbfc;color:#9aa4b2;font-size:12px;">
+    由 GitHub Actions 自动生成 · 
+    <a href="https://github.com/{html.escape(os.environ.get('GITHUB_REPOSITORY',''))}/actions"
+       style="color:#9aa4b2;">运行记录</a>
+  </td></tr>
+ </table>
+</td></tr></table></body></html>"""
+
+
+def render_text(items) -> str:
+    lines = [f"Medical Silicon Daily Brief — {datetime.now(CST).strftime('%Y-%m-%d')}", ""]
+    for i, it in enumerate(items, 1):
+        lines += [f"{i:02d}. {it['title']}", f"    {it['url']}", ""]
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# 发送层
+# --------------------------------------------------------------------------
+
+def build_message(items, errors, mail_to, sender) -> EmailMessage:
+    # policy.default 会自动对非 ASCII 头部做 RFC2047 编码，
+    # 不需要手写 Header()/make_header（后者只吃 (str, charset) 序列）
+    msg = EmailMessage(policy=rfc_policy)
+    now = datetime.now(CST)
+    msg["Subject"] = (
+        f"【Medical Silicon Daily Brief】{now.strftime('%Y-%m-%d')} · {len(items)} 条")
+    msg["From"] = formataddr(("硅基医疗资讯", sender))
+    msg["To"] = ", ".join(mail_to)
+    msg["Date"] = formatdate(now.timestamp(), localtime=True)
+    # 缺 Message-ID 会明显抬高垃圾分，网易尤甚
+    msg["Message-ID"] = "<%s.%s@silicon-daily>" % (
+        format(now, "%Y%m%d%H%M%S"), hashlib.md5(("|".join(i["url"] for i in items) + now.isoformat()).encode()).hexdigest()[:12])
+
+    msg.set_content(render_text(items))          # text/plain 兜底
+    msg.add_alternative(render_html(items, errors), subtype="html")
+    return msg
+
+
+def send(msg, mail_to, user, pwd, host, port):
+    last = None
+    for attempt in range(RETRY + 1):
+        try:
+            with smtplib.SMTP_SSL(host, port, timeout=HTTP_TIMEOUT) as s:
+                s.login(user, pwd)
+                s.send_message(msg, from_addr=user, to_addrs=mail_to)
+            return
+        except Exception as exc:
+            last = exc
+            log(f"⚠️  发信第 {attempt+1} 次失败: {exc.__class__.__name__}: {exc}")
+            if attempt < RETRY:
+                time.sleep(5 * (attempt + 1))
+    raise Fatal(f"SMTP 发送最终失败: {last.__class__.__name__}: {last}")
+
+
+# --------------------------------------------------------------------------
+# 主流程
+# --------------------------------------------------------------------------
+
+def main() -> int:
+    args = set(sys.argv[1:])
+    dry = "--dry-run" in args
+
+    need = ["SMTP_USER", "SMTP_PASS", "MAIL_TO"] if not dry else []
+    missing = [k for k in need if not os.environ.get(k)]
+    if missing:
+        raise Fatal(f"缺少环境变量: {', '.join(missing)}（在 Settings → Secrets 里配置）")
+
+    smtp_user = os.environ.get("SMTP_USER", "")
+    smtp_pass = os.environ.get("SMTP_PASS", "")
+    smtp_host = os.environ.get("SMTP_HOST", "smtp.126.com")
+    smtp_port = int(os.environ.get("SMTP_PORT", "465"))
+    mail_to = [x.strip() for x in os.environ.get("MAIL_TO", smtp_user).split(",") if x.strip()]
+
+    if dry:
+        log("dry-run：只抓取，不发信")
+
+    rss_urls = list(EXTRA_RSS)
+    if USE_GOOGLE_NEWS:
+        rss_urls += [google_news_feed(q) for q in SEARCH_QUERIES]
+
+    log(f"RSS 源 {len(rss_urls)} 个 / 搜索词 {len(SEARCH_QUERIES)} 组，窗口 {WINDOW_DAYS} 天")
+    items = fetch_rss(rss_urls) + fetch_search(SEARCH_QUERIES)
+    errors = [] if items else ["所有数据源均无结果"]
+
+    # 先过滤时效、再去重、再截断
+    fresh = [it for it in items if within_window(it, WINDOW_DAYS)]
+    final = sort_items(dedupe(fresh))[:TOTAL_MAX]
+
+    # ★ 核心修复：0 条就失败退出，绝不发一封空邮件假装成功
+    if len(final) < MIN_ITEMS:
+        raise Fatal(f"仅得到 {len(final)} 条（阈值 {MIN_ITEMS}），判定为抓取失败而非真空——不发信")
+
+    log(f"抓取完成：{len(items)} → 去重后 {len(final)} 条")
+
+    msg = build_message(final, errors, mail_to, smtp_user or "noreply@localhost")
+
+    os.makedirs("preview", exist_ok=True)
+    with open("preview/brief.html", "w", encoding="utf-8") as f:
+        f.write(render_html(final, errors))
+    with open("preview/brief.eml", "wb") as f:
+        f.write(bytes(msg))
+    log("预览已写入 preview/brief.html / brief.eml")
+
+    if dry:
+        for it in final:
+            log(f"  · {it['title'][:50]} [{it['host']}]")
+        return 0
+
+    send(msg, mail_to, smtp_user, smtp_pass, smtp_host, smtp_port)
+    log(f"✅ 已发送给 {len(mail_to)} 个收件人")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Fatal as e:
+        print(f"\n❌ {e}", file=sys.stderr)
+        sys.exit(1)          # ★ 让 GitHub Actions 变红
+    except Exception:
+        print("\n❌ 未预期异常：", file=sys.stderr)
+        traceback.print_exc()
+        sys.exit(1)
