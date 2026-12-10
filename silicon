@@ -55,8 +55,25 @@ SEARCH_QUERIES = [
     if q.strip()
 ]
 
-# 行业垂媒 RSS。留空也能跑；填了你自己的源，质量会明显好于纯搜索。
+# 行业垂媒 RSS。以下是 2026-12-10 逐个实拉验证过的源（返回可解析、条目新鲜）。
+# 注意：MPO / Medical Design & Outsourcing / MedTech Dive / MDDI / Plastics News /
+# Design News / Plastics Today 这些最对口的站点对数据中心 IP 返 403（Cloudflare），
+# 在 GitHub runner 上同样会被挡，所以不要往这里加——加了也是白加。
+VERIFIED_RSS = [
+    "https://rubberworld.com/feed/",              # 有机硅/LSR/医疗橡胶工艺，最对口
+    "https://chinameddevice.com/feed/",           # NMPA 中国法规与注册
+    "https://www.gov.uk/drug-device-alerts.atom", # 器械安全警报/召回
+    "https://orthotw.com/feed.xml",               # 骨科器械设计与材料
+    "https://bonezonepub.com/feed",               # 骨科产品开发/材料选型/包装
+    "https://www.thefdalawblog.com/feed/",        # FDA 监管动态
+    "https://www.greenlight.guru/blog/rss.xml",   # QMS / ISO 13485
+    "https://www.3dprintingindustry.com/feed/",   # 增材制造（硅胶模具/原型相关）
+    "https://www.nature.com/natbiomedeng.rss",    # 生物医学工程研究
+    "https://api.medicalfuturist.com/feed",       # 医疗科技综述
+]
 EXTRA_RSS = [u.strip() for u in re.split(r"[,\n]", os.environ.get("RSS_FEEDS", "")) if u.strip()]
+FEEDS = EXTRA_RSS + VERIFIED_RSS   # 你自己配的排在前面，优先级更高
+
 
 # 用 Google News 的 RSS 端点按查询词生成资讯源（比直连 DDG 稳定，天然带时效）。
 USE_GOOGLE_NEWS = os.environ.get("USE_GOOGLE_NEWS", "1") == "1"
@@ -67,6 +84,7 @@ TOTAL_MAX = int(os.environ.get("TOTAL_MAX", "20"))
 MIN_ITEMS = int(os.environ.get("MIN_ITEMS", "1"))
 HTTP_TIMEOUT = int(os.environ.get("HTTP_TIMEOUT", "20"))
 RETRY = int(os.environ.get("RETRY", "2"))
+HOST_CAP = int(os.environ.get("HOST_CAP", "3"))
 
 
 class Fatal(Exception):
@@ -154,8 +172,90 @@ def within_window(it, days):
     return it["ts"] >= (time.time() - days * 86400)
 
 
-def sort_items(items):
-    return sorted(items, key=lambda x: (x["ts"] or 0), reverse=True)
+# --------------------------------------------------------------------------
+# 相关性闸门
+# 搜索后端会把命中 "medical" 的词典页/官网首页捞进来（实测出现过
+# merriam-webster 释义页、WebMD 首页、加州医疗补助页），必须硬过滤。
+# 规则：标题+摘要必须命中至少一个 TIER_A 品类词，否则丢弃。
+# TIER_B 只用于排序加权，不能单独让条目通过。
+# --------------------------------------------------------------------------
+
+# 严格品类词：至少命中 1 个才允许通过闸门。
+# 只靠 TIER_A 会漏进「大陆集团 CDP 气候评级」「巴拿马轮胎回收」这类
+# 橡胶行业但跟医用无关的条目，所以这里必须是医用/硅胶/器械级别的强信号。
+TIER_STRICT = [
+    "silicone", "硅胶", "有机硅", "lsr", "siloxane", "biocompat", "生物相容",
+    "iso 10993", "implant", "植入", "prosthe", "人工关节",
+    "medical device", "医疗器械", "医械", "medtech", "device recall",
+    "mask", "面罩", "respirat", "呼吸", "ventilat", "anesthesia", "麻醉",
+    "catheter", "导管", "syringe", "注射器", "tubing", "管路", "infusion",
+    "nmpa", "cfda", "510(k)", "510k", "pma", "mdr", "ivdr", "fda clear",
+    "fda warn", "recall", "召回", "警戒", "vigi",
+]
+# 次级品类词：不单独放行，只用于加分
+TIER_A = [
+    "silicon", "elastomer", "弹性体", "rubber", "橡胶", "polymer", "聚合",
+    "injection mold", "注塑", "extrusion", "挤出", "molding", "成型",
+    "o-ring", "seal", "密封", "tpe", "tpu", "polyurethane", "聚氨酯",
+    "manufactur", "制造", "supplier", "供应", "material", "材料",
+    "regulatory", "监管", "standard", "标准", "clinical", "临床",
+    "packaging", "包装", "steril", "无菌", "quality", "质量",
+]
+TIER_B = ["fda", "market", "测试", "检测", "approval", "获批", "上市",
+          "price", "价格", "涨价", "capacity", "产能", "research", "研究"]
+
+# 明显无关的词典/百科/导流站
+BLACKLIST_HOST = {
+    "merriam-webster.com", "dictionary.com", "thesaurus.com", "wikipedia.org",
+    "britannica.com", "webmd.com", "wordreference.com", "cambridge.org",
+}
+
+
+def rel_score(it) -> tuple:
+    """返回 (严格品类命中, 次级命中, B 命中, 域名是否对口)。
+    域名命中只加分，不单独放行。"""
+    blob = (it["title"] + " " + it["summary"]).lower()
+    host = (it.get("host") or "").lower()
+    s = sum(1 for k in TIER_STRICT if k in blob)
+    a = sum(1 for k in TIER_A if k in blob)
+    b = sum(1 for k in TIER_B if k in blob)
+    onhost = any(k in host for k in ("silicone", "rubber", "plastic", "medtech",
+                                     "medical", "device", "ortho", "bone", "fda", "gov"))
+    return s, a, b, onhost
+
+
+def _host_hit(host: str, names) -> bool:
+    """www.merriam-webster.com 要能匹配上黑名单里的 merriam-webster.com"""
+    h = (host or "").lower()
+    return any(h == n or h.endswith("." + n) for n in names)
+
+
+def gate(items):
+    """硬过滤 + 域名配额，返回 (保留列表, 被丢弃数量)。"""
+    kept, dropped, per_host = [], 0, {}
+    for it in items:
+        host = it.get("host", "")
+        root = it["url"].split("://", 1)[-1]
+        path = "/" + (root.split("/", 1)[1].split("?")[0] if "/" in root else "")
+        s, a, b, onhost = rel_score(it)
+        if _host_hit(host, BLACKLIST_HOST):
+            dropped += 1
+            continue
+        if host and path.rstrip("/") == "":          # 站点首页，没有具体文章
+            dropped += 1
+            continue
+        if s < 1:                                    # ★ 正文必须命中严格品类词
+            dropped += 1
+            continue
+        if per_host.get(host, 0) >= HOST_CAP:        # 同一域名刷屏限制
+            dropped += 1
+            continue
+        per_host[host] = per_host.get(host, 0) + 1
+        it["score"] = s * 6 + a * 2 + b + (3 if onhost else 0)
+        it["why"] = ",".join(k for k in TIER_STRICT if k in (it["title"] + " " + it["summary"]).lower())[:40]
+        kept.append(it)
+    kept.sort(key=lambda x: (x["score"], x["ts"] or 0), reverse=True)
+    return kept, dropped
 
 
 # --------------------------------------------------------------------------
@@ -190,13 +290,21 @@ def fetch_rss(urls) -> list:
         log("⚠️  feedparser 未安装，跳过 RSS")
         return []
 
+    # feedparser 默认的 "Feedparser/6.0" UA 容易被 WAF 直接 403，换浏览器式 UA
+    hdrs = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+
     items = []
     for u in urls:
         if time_up():
             log(f"⏱️  抓取预算用尽，剩余 {len(urls)} 个源未抓")
             break
         try:
-            parsed = feedparser.parse(u, request_headers={"User-Agent": "SiliconDaily/1.0"})
+            parsed = feedparser.parse(u, request_headers=hdrs)
             if getattr(parsed, "bozo", 0) and not parsed.entries:
                 log(f"⚠️  RSS 不可用: {u} ({getattr(parsed,'bozo_exception','?')})")
                 continue
@@ -399,7 +507,7 @@ def main() -> int:
     if dry:
         log("dry-run：只抓取，不发信")
 
-    rss_urls = list(EXTRA_RSS)
+    rss_urls = list(FEEDS)
     if USE_GOOGLE_NEWS:
         rss_urls += [google_news_feed(q) for q in SEARCH_QUERIES]
 
@@ -407,15 +515,18 @@ def main() -> int:
     items = fetch_rss(rss_urls) + fetch_search(SEARCH_QUERIES)
     errors = [] if items else ["所有数据源均无结果"]
 
-    # 先过滤时效、再去重、再截断
+    # 过滤时效 -> 去重 -> 相关性闸门 -> 截断
     fresh = [it for it in items if within_window(it, WINDOW_DAYS)]
-    final = sort_items(dedupe(fresh))[:TOTAL_MAX]
+    deduped = dedupe(fresh)
+    final, dropped = gate(deduped)      # gate 内部已按 (相关度, 时间) 排序并做了域名配额
+    final = final[:TOTAL_MAX]
 
     # ★ 核心修复：0 条就失败退出，绝不发一封空邮件假装成功
     if len(final) < MIN_ITEMS:
         raise Fatal(f"仅得到 {len(final)} 条（阈值 {MIN_ITEMS}），判定为抓取失败而非真空——不发信")
 
-    log(f"抓取完成：{len(items)} → 去重后 {len(final)} 条")
+    log(f"抓取 {len(items)} 条 → 去重 {len(deduped)} 条 → "
+        f"闸门丢弃 {dropped} 条无关 → 保留 {len(final)} 条")
 
     msg = build_message(final, errors, mail_to, smtp_user or "noreply@localhost")
 
@@ -428,7 +539,7 @@ def main() -> int:
 
     if dry:
         for it in final:
-            log(f"  · {it['title'][:50]} [{it['host']}]")
+            log(f"  · {it['title'][:48]} [{it['host']}] ←命中:{it.get('why','')}")
         return 0
 
     send(msg, mail_to, smtp_user, smtp_pass, smtp_host, smtp_port)
